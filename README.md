@@ -154,7 +154,8 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    # v1.2.3 only. A bare "v*" also matches moving major tags like v1.
+    tags: ["v*.*.*"]
 
 jobs:
   release:

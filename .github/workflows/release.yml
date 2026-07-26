@@ -2,7 +2,8 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    # v1.2.3 only. A bare "v*" would also fire on the moving major tag.
+    tags: ["v*.*.*"]
 
 permissions:
   contents: write
