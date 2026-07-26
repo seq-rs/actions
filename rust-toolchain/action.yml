@@ -1,0 +1,84 @@
+name: Rust toolchain
+description: Install a Rust toolchain with the runner's rustup and make it the default.
+
+inputs:
+  toolchain:
+    description: 'Toolchain spec: stable, beta, nightly, 1.85.0, nightly-2025-01-01.'
+    required: false
+    default: stable
+  profile:
+    description: 'rustup profile: minimal, default or complete.'
+    required: false
+    default: minimal
+  components:
+    description: Extra components, comma or space separated (clippy, rustfmt, llvm-tools).
+    required: false
+    default: ''
+  targets:
+    description: Extra target triples, comma or space separated.
+    required: false
+    default: ''
+  override:
+    description: >-
+      Export RUSTUP_TOOLCHAIN so the requested toolchain wins over a
+      rust-toolchain.toml in the repo. Off by default: a repo pin is respected.
+    required: false
+    default: 'false'
+
+outputs:
+  version:
+    description: 'Resolved rustc version, e.g. 1.85.0.'
+    value: ${{ steps.install.outputs.version }}
+  cachekey:
+    description: Short hash of the installed rustc version, for use in cache keys.
+    value: ${{ steps.install.outputs.cachekey }}
+
+runs:
+  using: composite
+  steps:
+    - id: install
+      shell: bash
+      env:
+        INPUT_TOOLCHAIN: ${{ inputs.toolchain }}
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_COMPONENTS: ${{ inputs.components }}
+        INPUT_TARGETS: ${{ inputs.targets }}
+        INPUT_OVERRIDE: ${{ inputs.override }}
+      run: |
+        set -euo pipefail
+
+        sha256() {
+          if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi
+        }
+
+        if ! command -v rustup >/dev/null 2>&1; then
+          echo "::error::rustup not found on this runner. Install rustup before using this action." >&2
+          exit 1
+        fi
+
+        args=(toolchain install "$INPUT_TOOLCHAIN" --profile "$INPUT_PROFILE" --no-self-update)
+        for c in $(echo "$INPUT_COMPONENTS" | tr ',' ' '); do
+          args+=(--component "$c")
+        done
+        for t in $(echo "$INPUT_TARGETS" | tr ',' ' '); do
+          args+=(--target "$t")
+        done
+
+        rustup "${args[@]}"
+        rustup default "$INPUT_TOOLCHAIN"
+
+        # read through `rustup run` so a rust-toolchain.toml in the tree cannot shadow the answer
+        verbose=$(rustup run "$INPUT_TOOLCHAIN" rustc -vV)
+        version=$(printf '%s\n' "$verbose" | awk '/^release:/ {print $2}')
+        cachekey=$(printf '%s' "$verbose" | sha256 | cut -c1-12)
+
+        {
+          echo "version=$version"
+          echo "cachekey=$cachekey"
+        } >>"$GITHUB_OUTPUT"
+
+        if [ "$INPUT_OVERRIDE" = "true" ]; then
+          echo "RUSTUP_TOOLCHAIN=$INPUT_TOOLCHAIN" >>"$GITHUB_ENV"
+        fi
+
+        echo "installed $INPUT_TOOLCHAIN (rustc $version)"

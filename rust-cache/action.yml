@@ -1,0 +1,146 @@
+name: Rust cache
+description: Cache the cargo registry, git database and target directories, keyed on toolchain and manifests.
+
+inputs:
+  workspaces:
+    description: Cargo workspace roots, space or newline separated. Their target dirs are cached.
+    required: false
+    default: '.'
+  prefix:
+    description: Key namespace. Bump it to invalidate every cache, or vary it to isolate jobs.
+    required: false
+    default: v1
+  key:
+    description: Extra key material, mixed in verbatim. Use for job- or feature-specific caches.
+    required: false
+    default: ''
+  cache-targets:
+    description: Cache the workspace target directories.
+    required: false
+    default: 'true'
+  cache-bin:
+    description: Cache $CARGO_HOME/bin so cargo-installed tools survive between runs.
+    required: false
+    default: 'true'
+  save:
+    description: Save the cache at the end of the job. Set false on jobs that should only read.
+    required: false
+    default: 'true'
+  incremental:
+    description: Leave incremental compilation on. Off by default, it only bloats the cache in CI.
+    required: false
+    default: 'false'
+
+outputs:
+  cache-hit:
+    description: True when the primary key matched exactly.
+    value: ${{ steps.cache.outputs.cache-hit || steps.restore.outputs.cache-hit }}
+  cache-key:
+    description: The primary key used.
+    value: ${{ steps.plan.outputs.key }}
+
+runs:
+  using: composite
+  steps:
+    - id: plan
+      shell: bash
+      env:
+        INPUT_WORKSPACES: ${{ inputs.workspaces }}
+        INPUT_PREFIX: ${{ inputs.prefix }}
+        INPUT_KEY: ${{ inputs.key }}
+        INPUT_CACHE_TARGETS: ${{ inputs.cache-targets }}
+        INPUT_CACHE_BIN: ${{ inputs.cache-bin }}
+        INPUT_INCREMENTAL: ${{ inputs.incremental }}
+      run: |
+        set -euo pipefail
+
+        sha256() {
+          if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi
+        }
+
+        if ! command -v rustc >/dev/null 2>&1; then
+          echo "::error::rustc not found. Install the toolchain before restoring the cache." >&2
+          exit 1
+        fi
+
+        cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+
+        paths=(
+          "$cargo_home/registry/index"
+          "$cargo_home/registry/cache"
+          "$cargo_home/git/db"
+        )
+        if [ "$INPUT_CACHE_BIN" = "true" ]; then
+          paths+=("$cargo_home/bin")
+        fi
+
+        # registry/src is intentionally absent: cargo re-extracts it from registry/cache
+
+        for ws in $INPUT_WORKSPACES; do
+          if [ ! -d "$ws" ]; then
+            echo "::error::workspace root '$ws' does not exist" >&2
+            exit 1
+          fi
+          if [ "$INPUT_CACHE_TARGETS" = "true" ]; then
+            paths+=("${ws%/}/target")
+          fi
+        done
+
+        # Key material: everything that invalidates a build. Manifests and lockfiles cover the
+        # dependency graph, rustc -vV covers the toolchain, the env vars cover build flags.
+        material=$(mktemp)
+        rustc -vV >>"$material"
+        for var in RUSTFLAGS RUSTDOCFLAGS RUSTC_WRAPPER CARGO_BUILD_TARGET CARGO_PROFILE; do
+          echo "$var=${!var-}" >>"$material"
+        done
+        echo "extra=$INPUT_KEY" >>"$material"
+
+        for ws in $INPUT_WORKSPACES; do
+          while IFS= read -r f; do
+            printf '%s ' "$f" >>"$material"
+            sha256 <"$f" >>"$material"
+          done < <(
+            {
+              find "$ws" -name target -prune -o -type f \
+                \( -name Cargo.lock -o -name Cargo.toml -o -name 'rust-toolchain' -o -name 'rust-toolchain.toml' \) -print
+              if [ -f "${ws%/}/.cargo/config.toml" ]; then
+                echo "${ws%/}/.cargo/config.toml"
+              fi
+            } | LC_ALL=C sort
+          )
+        done
+
+        digest=$(sha256 <"$material" | cut -c1-16)
+        rustcdigest=$(rustc -vV | sha256 | cut -c1-12)
+        base="${INPUT_PREFIX}-${RUNNER_OS}-${RUNNER_ARCH}-cargo-${rustcdigest}"
+
+        {
+          echo "key=${base}-${digest}"
+          # only fall back within the same toolchain: a target dir from another rustc is dead weight
+          echo "restore-keys=${base}-"
+          echo "paths<<EOF_PATHS"
+          printf '%s\n' "${paths[@]}"
+          echo "EOF_PATHS"
+        } >>"$GITHUB_OUTPUT"
+
+        if [ "$INPUT_INCREMENTAL" != "true" ]; then
+          echo "CARGO_INCREMENTAL=0" >>"$GITHUB_ENV"
+        fi
+
+    # actions/cache is GitHub-owned and pinned by commit. It is the only way to reach the
+    # runner's cache service; there is no REST equivalent.
+    - id: cache
+      if: inputs.save == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.plan.outputs.paths }}
+        key: ${{ steps.plan.outputs.key }}
+        restore-keys: ${{ steps.plan.outputs.restore-keys }}
+
+    - id: restore
+      if: inputs.save != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.plan.outputs.paths }}
+        key: ${{ steps.plan.outputs.key }}
+        restore-keys: ${{ steps.plan.outputs.restore-keys }}

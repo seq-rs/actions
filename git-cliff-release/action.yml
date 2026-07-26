@@ -1,0 +1,240 @@
+name: git-cliff release
+description: Render the pushed tag's changelog section with git-cliff and publish it as a GitHub release.
+
+inputs:
+  config:
+    description: Path to the cliff config.
+    required: false
+    default: cliff.toml
+  tag:
+    description: Tag to release. Defaults to the pushed tag.
+    required: false
+    default: ''
+  args:
+    description: Arguments passed to git-cliff when rendering the notes.
+    required: false
+    default: --latest --strip all
+  changelog-file:
+    description: Also render the full changelog to this path. Empty means skip.
+    required: false
+    default: ''
+  create-release:
+    description: Create (or update) the GitHub release. Set false to only render the notes.
+    required: false
+    default: 'true'
+  title:
+    description: Release title. Defaults to the tag.
+    required: false
+    default: ''
+  draft:
+    description: Publish as a draft.
+    required: false
+    default: 'false'
+  prerelease:
+    description: 'true, false, or auto to infer from a prerelease suffix in the tag.'
+    required: false
+    default: auto
+  files:
+    description: Extra assets to attach, space or newline separated. Globs allowed.
+    required: false
+    default: ''
+  git-cliff-version:
+    description: git-cliff version to download. Needs a matching checksum file in this action.
+    required: false
+    default: 2.13.1
+  token:
+    description: 'Token used to create the release. Needs contents: write permission.'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  tag:
+    description: The released tag.
+    value: ${{ steps.notes.outputs.tag }}
+  notes-file:
+    description: Path to the rendered release notes.
+    value: ${{ steps.notes.outputs.notes-file }}
+  release-url:
+    description: URL of the created or updated release.
+    value: ${{ steps.release.outputs.release-url }}
+
+runs:
+  using: composite
+  steps:
+    - id: install
+      shell: bash
+      env:
+        VERSION: ${{ inputs.git-cliff-version }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+
+        case "$RUNNER_OS" in
+          Linux) triple_os=unknown-linux-musl ;;
+          macOS) triple_os=apple-darwin ;;
+          *) echo "::error::$RUNNER_OS is not supported by this action" >&2; exit 1 ;;
+        esac
+        case "$RUNNER_ARCH" in
+          X64) triple_arch=x86_64 ;;
+          ARM64) triple_arch=aarch64 ;;
+          *) echo "::error::$RUNNER_ARCH is not supported by this action" >&2; exit 1 ;;
+        esac
+
+        asset="git-cliff-${VERSION}-${triple_arch}-${triple_os}.tar.gz"
+        sums="${ACTION_PATH}/checksums/git-cliff-${VERSION}.sha512"
+        if [ ! -f "$sums" ]; then
+          echo "::error::no pinned checksums for git-cliff ${VERSION}. Add checksums/git-cliff-${VERSION}.sha512 to the action." >&2
+          exit 1
+        fi
+
+        expected=$(awk -v want="$asset" '$2 == want || $2 == "*" want { print $1 }' "$sums")
+        if [ -z "$expected" ]; then
+          echo "::error::$asset is not listed in $(basename "$sums")" >&2
+          exit 1
+        fi
+
+        workdir="${RUNNER_TEMP}/git-cliff-${VERSION}-dl"
+        mkdir -p "$workdir"
+        curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
+          --retry 3 --retry-connrefused \
+          --output "${workdir}/${asset}" \
+          "https://github.com/orhun/git-cliff/releases/download/v${VERSION}/${asset}"
+
+        if command -v sha512sum >/dev/null 2>&1; then
+          actual=$(sha512sum "${workdir}/${asset}" | cut -d' ' -f1)
+        else
+          actual=$(shasum -a 512 "${workdir}/${asset}" | cut -d' ' -f1)
+        fi
+        if [ "$actual" != "$expected" ]; then
+          echo "::error::checksum mismatch for $asset (expected $expected, got $actual)" >&2
+          exit 1
+        fi
+
+        tar -xzf "${workdir}/${asset}" -C "$workdir"
+        bin="${workdir}/git-cliff-${VERSION}/git-cliff"
+        chmod +x "$bin"
+        echo "bin=$bin" >>"$GITHUB_OUTPUT"
+        "$bin" --version
+
+    - id: notes
+      shell: bash
+      env:
+        BIN: ${{ steps.install.outputs.bin }}
+        CONFIG: ${{ inputs.config }}
+        INPUT_TAG: ${{ inputs.tag }}
+        INPUT_ARGS: ${{ inputs.args }}
+        CHANGELOG_FILE: ${{ inputs.changelog-file }}
+        # cliff.toml may enable [remote.github]; git-cliff hits the API and needs auth for it
+        GITHUB_TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+
+        tag="$INPUT_TAG"
+        if [ -z "$tag" ]; then
+          if [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then
+            echo "::error::not a tag ref. Pass the 'tag' input when running outside a tag push." >&2
+            exit 1
+          fi
+          tag="$GITHUB_REF_NAME"
+        fi
+
+        if [ ! -f "$CONFIG" ]; then
+          echo "::error::config '$CONFIG' not found in the checkout" >&2
+          exit 1
+        fi
+
+        # git-cliff walks history and tags, so a shallow checkout has nothing to render
+        if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+          echo "shallow checkout, fetching full history"
+          git fetch --prune --unshallow --tags --quiet
+        fi
+        git fetch --force --tags --quiet || true
+
+        # --tag only names the tag for not-yet-tagged commits; passing it for an existing tag warns
+        tag_args=()
+        if ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+          tag_args+=(--tag "$tag")
+        fi
+
+        notes="${RUNNER_TEMP}/release-notes-${tag}.md"
+        read -ra cliff_args <<<"$INPUT_ARGS"
+        "$BIN" --config "$CONFIG" ${tag_args[@]+"${tag_args[@]}"} "${cliff_args[@]}" --output "$notes"
+
+        if [ ! -s "$notes" ]; then
+          echo "::error::git-cliff produced empty notes for $tag" >&2
+          exit 1
+        fi
+
+        if [ -n "$CHANGELOG_FILE" ]; then
+          "$BIN" --config "$CONFIG" ${tag_args[@]+"${tag_args[@]}"} --output "$CHANGELOG_FILE"
+        fi
+
+        {
+          echo "tag=$tag"
+          echo "notes-file=$notes"
+        } >>"$GITHUB_OUTPUT"
+
+        {
+          echo "## Release notes for \`$tag\`"
+          echo
+          cat "$notes"
+        } >>"$GITHUB_STEP_SUMMARY"
+
+    - id: release
+      if: inputs.create-release == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        GH_REPO: ${{ github.repository }}
+        TAG: ${{ steps.notes.outputs.tag }}
+        NOTES: ${{ steps.notes.outputs.notes-file }}
+        INPUT_TITLE: ${{ inputs.title }}
+        INPUT_DRAFT: ${{ inputs.draft }}
+        INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        INPUT_FILES: ${{ inputs.files }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "${GH_TOKEN:-}" ]; then
+          echo "::error::no token available. Pass the 'token' input and grant contents: write." >&2
+          exit 1
+        fi
+
+        title="${INPUT_TITLE:-$TAG}"
+
+        prerelease="$INPUT_PRERELEASE"
+        if [ "$prerelease" = auto ]; then
+          # v1.2.3 is a release, v1.2.3-rc.1 is not
+          case "$TAG" in
+            *-*) prerelease=true ;;
+            *) prerelease=false ;;
+          esac
+        fi
+
+        files=()
+        for pattern in $INPUT_FILES; do
+          files+=($pattern)
+        done
+
+        if gh release view "$TAG" >/dev/null 2>&1; then
+          gh release edit "$TAG" \
+            --notes-file "$NOTES" \
+            --title "$title" \
+            --draft="$INPUT_DRAFT" \
+            --prerelease="$prerelease"
+          if [ ${#files[@]} -gt 0 ]; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+          fi
+        else
+          gh release create "$TAG" \
+            --verify-tag \
+            --notes-file "$NOTES" \
+            --title "$title" \
+            --draft="$INPUT_DRAFT" \
+            --prerelease="$prerelease" \
+            ${files[@]+"${files[@]}"}
+        fi
+
+        url=$(gh release view "$TAG" --json url --jq .url)
+        echo "release-url=$url" >>"$GITHUB_OUTPUT"
+        echo "released $TAG: $url"

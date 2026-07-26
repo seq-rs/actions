@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: rust-toolchain + rust-cache
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - id: toolchain
+        uses: ./rust-toolchain
+        with:
+          components: clippy
+
+      - id: cache
+        uses: ./rust-cache
+        with:
+          workspaces: fixtures/hello
+
+      - name: Report
+        run: |
+          echo "rustc ${{ steps.toolchain.outputs.version }} (${{ steps.toolchain.outputs.cachekey }})"
+          echo "cache key ${{ steps.cache.outputs.cache-key }}, hit=${{ steps.cache.outputs.cache-hit }}"
+
+      - run: cargo clippy --manifest-path fixtures/hello/Cargo.toml -- -D warnings
+      - run: cargo build --manifest-path fixtures/hello/Cargo.toml
+
+  cliff:
+    name: git-cliff-release (render only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - id: notes
+        uses: ./git-cliff-release
+        with:
+          config: fixtures/cliff-selftest.toml
+          tag: v0.0.0-selftest
+          args: --unreleased --strip all
+          create-release: 'false'
+
+      - run: cat "${{ steps.notes.outputs.notes-file }}"
